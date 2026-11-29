@@ -28,7 +28,7 @@ import androidx.media3.common.Player
 import java.io.File
 import java.util.Locale
 
-internal enum class PlayerGlyph { SETTINGS, HOME, CLOSE, SLEEP, PLAY, PAUSE, BACK_TEN, FORWARD_TEN, PREVIOUS, NEXT, REPEAT, REPEAT_ONE }
+internal enum class PlayerGlyph { SETTINGS, HOME, CLOSE, SLEEP, CAPTIONS, PLAY, PAUSE, BACK_TEN, FORWARD_TEN, PREVIOUS, NEXT, REPEAT, REPEAT_ONE }
 
 internal class GlyphButton(context: Context, glyph: PlayerGlyph, description: String, color: Int) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -36,6 +36,7 @@ internal class GlyphButton(context: Context, glyph: PlayerGlyph, description: St
         set(value) { if (field != value) { field = value; invalidate() } }
     var tint = color
         set(value) { if (field != value) { field = value; invalidate() } }
+    var iconDp = 30
 
     init {
         contentDescription = description
@@ -47,7 +48,7 @@ internal class GlyphButton(context: Context, glyph: PlayerGlyph, description: St
     override fun getAccessibilityClassName(): CharSequence = "android.widget.Button"
 
     override fun onDraw(canvas: Canvas) {
-        val side = minOf(width, height, (30 * resources.displayMetrics.density).toInt())
+        val side = minOf(width, height, (iconDp * resources.displayMetrics.density).toInt())
         canvas.save()
         canvas.translate((width - side) / 2f, (height - side) / 2f)
         canvas.scale(side / 24f, side / 24f)
@@ -98,6 +99,15 @@ internal class GlyphButton(context: Context, glyph: PlayerGlyph, description: St
                 line(4f, 5.5f, 7.5f, 2.8f); line(16.5f, 2.8f, 20f, 5.5f)
                 line(7f, 18.5f, 5.5f, 21f); line(17f, 18.5f, 18.5f, 21f)
             }
+            PlayerGlyph.CAPTIONS -> {
+                paint.style = Paint.Style.STROKE
+                canvas.drawRoundRect(2.8f, 5.4f, 21.2f, 18.6f, 2.6f, 2.6f, paint)
+                paint.style = Paint.Style.FILL
+                paint.textAlign = Paint.Align.CENTER
+                paint.textSize = 8.7f
+                paint.typeface = Typeface.DEFAULT_BOLD
+                canvas.drawText("CC", 12f, 15.1f, paint)
+            }
             PlayerGlyph.PLAY -> triangle(7f, 4f, 20f, 12f, 7f, 20f)
             PlayerGlyph.PAUSE -> {
                 paint.style = Paint.Style.FILL
@@ -139,6 +149,7 @@ internal data class PlaybackState(
     val repeat: Int,
     val hasPrevious: Boolean,
     val hasNext: Boolean,
+    val cues: List<Cue> = emptyList(),
 )
 
 internal class PlaybackPanel(
@@ -157,6 +168,9 @@ internal class PlaybackPanel(
     private val yellow = appearance.highlight
     private val pale = appearance.lightInk
     private var state: PlaybackState? = null
+    private val settings = context.getSharedPreferences("player", Context.MODE_PRIVATE)
+    private var captionsEnabled = settings.getBoolean("captions-visible", true)
+    val needsCaptionTicks get() = expanded != null && captionsEnabled && state?.cues?.isNotEmpty() == true
     private var expanded: Expanded? = null
     private var preview = false
 
@@ -191,7 +205,8 @@ internal class PlaybackPanel(
         val dialog: Dialog, val title: TextView, val album: TextView, val actors: TextView,
         val cover: ImageView, val play: GlyphButton, val back: GlyphButton, val forward: GlyphButton,
         val previous: GlyphButton, val next: GlyphButton, val repeat: GlyphButton,
-        val repeatLabel: TextView, val slider: SeekBar, val elapsed: TextView, val total: TextView
+        val repeatLabel: TextView, val slider: SeekBar, val elapsed: TextView, val total: TextView,
+        val subtitle: TextView, val captions: GlyphButton,
     )
 
     fun update(value: PlaybackState?) {
@@ -240,6 +255,31 @@ internal class PlaybackPanel(
             }
             full.total.text = clock(value.duration)
             setCover(full.cover, value.cover, 1)
+            val captionState = when {
+                value.cues.isEmpty() -> 0
+                captionsEnabled -> 2
+                else -> 1
+            }
+            if (full.captions.tag != captionState) {
+                full.captions.tag = captionState
+                full.captions.isEnabled = captionState != 0
+                full.captions.isSelected = captionState == 2
+                full.captions.tint = if (captionState == 2) Color.WHITE else muted
+                full.captions.background = when (captionState) {
+                    2 -> appearance.ripple(green, dp(12).toFloat())
+                    1 -> appearance.ripple(appearance.paper, dp(12).toFloat())
+                    else -> null
+                }
+                full.captions.contentDescription = when (captionState) {
+                    2 -> "字幕已开启，点击关闭"
+                    1 -> "字幕已关闭，点击开启"
+                    else -> "没有匹配的 VTT 字幕"
+                }
+                full.captions.invalidate()
+            }
+            val caption = if (captionsEnabled) cueAt(value.cues, value.position).orEmpty() else ""
+            full.subtitle.visibility = if (caption.isEmpty()) View.GONE else View.VISIBLE
+            if (full.subtitle.text != caption) full.subtitle.text = caption
         }
     }
 
@@ -255,15 +295,34 @@ internal class PlaybackPanel(
             view.setPadding(bars.left + dp(20), bars.top + dp(8), bars.right + dp(20), bars.bottom + dp(14))
             insets
         }
+        val captions = icon(PlayerGlyph.CAPTIONS, "字幕", ink) {
+            captionsEnabled = !captionsEnabled
+            settings.edit().putBoolean("captions-visible", captionsEnabled).apply()
+            update(state)
+        }
         root.addView(row().apply {
             addView(icon(PlayerGlyph.CLOSE, "收起播放器", ink) { dialog.dismiss() }, size(48, 48))
             addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
+            addView(captions, size(48, 48))
             addView(icon(PlayerGlyph.SLEEP, "定时关闭", ink, openSleepTimer), size(48, 48))
         })
         val content = column()
         root.addView(ScrollView(context).apply { addView(content) }, LinearLayout.LayoutParams(-1, 0, 1f))
         val artwork = ImageView(context).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
-        content.addView(frameForCover(artwork, 18, true), space(4))
+        val subtitle = text("", 16, Color.WHITE).apply {
+            background = rounded(0xDB172720.toInt(), 12)
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            maxLines = 5
+            ellipsize = TextUtils.TruncateAt.END
+            visibility = View.GONE
+        }
+        val coverFrame = frameForCover(artwork, 18, true).apply {
+            addView(subtitle, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
+                setMargins(dp(10), 0, dp(10), dp(10))
+            })
+        }
+        content.addView(coverFrame, space(4))
         val album = text("", 13, muted)
         val title = text("", 25, ink, true)
         val actors = text("", 15, muted)
@@ -321,7 +380,7 @@ internal class PlaybackPanel(
             setOnClickListener { cycleRepeat() }
         }, space(8))
         expanded = Expanded(dialog, title, album, actors, artwork, play, back, forward, previous, next,
-            repeat, repeatLabel, slider, elapsed, total)
+            repeat, repeatLabel, slider, elapsed, total, subtitle, captions)
         dialog.setContentView(root)
         dialog.setOnDismissListener { expanded = null; preview = false }
         dialog.show()
@@ -366,10 +425,7 @@ internal class PlaybackPanel(
         if (bold) setTypeface(typeface, Typeface.BOLD)
     }
     private fun TextView.oneLine() { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
-    private fun rounded(color: Int, radius: Int) = GradientDrawable().apply {
-        setColor(color)
-        cornerRadius = dp(radius).toFloat()
-    }
+    private fun rounded(color: Int, radius: Int) = appearance.surface(color, dp(radius).toFloat())
     private fun row() = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
     private fun column() = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private fun dp(value: Int) = (value * context.resources.displayMetrics.density + 0.5f).toInt()

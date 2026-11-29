@@ -30,20 +30,32 @@ internal class AudioAppearance(val accent: Int, val blurCovers: Boolean) {
     val muted = mix(0xFF52625B.toInt(), accent, 0.10f)
     val strong = mix(0xFF172720.toInt(), accent, if (Color.luminance(accent) > 0.40f) 0.29f else 0.56f)
     val pale = mix(Color.WHITE, accent, 0.15f)
-    val paper = 0xD7FFFFFF.toInt()
+    val paper = ColorUtils.setAlphaComponent(mix(Color.WHITE, accent, 0.07f), 208)
     val lightInk = mix(Color.WHITE, pale, 0.40f)
     val highlight = mix(0xFFF6EABD.toInt(), pale, 0.32f)
 
     fun backdrop() = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(
-        mix(Color.WHITE, accent, 0.18f),
-        0xFFF9FAF3.toInt(),
-        mix(Color.WHITE, accent, 0.11f)
+        mix(0xFFF7FBF9.toInt(), accent, 0.32f),
+        0xFFF7FBF8.toInt(),
+        mix(0xFFF4F6FB.toInt(), accent, 0.23f)
     ))
 
     fun surface(color: Int, radius: Float, outline: Boolean = true) = GradientDrawable().apply {
-        setColor(color)
         cornerRadius = radius
-        if (outline) setStroke(1, 0x92FFFFFF.toInt())
+        if (outline && Color.alpha(color) > 0) {
+            val alpha = Color.alpha(color)
+            val base = ColorUtils.setAlphaComponent(color, 255)
+            val light = Color.luminance(base) > 0.45f
+            orientation = GradientDrawable.Orientation.TL_BR
+            colors = intArrayOf(
+                ColorUtils.setAlphaComponent(mix(base, Color.WHITE, if (light) 0.81f else 0.13f), minOf(255, alpha + 36)),
+                color,
+                ColorUtils.setAlphaComponent(mix(base, accent, if (light) 0.10f else 0.16f), maxOf(0, alpha - 29))
+            )
+            setStroke(1, if (light) 0xC9FFFFFF.toInt() else 0x59FFFFFF)
+        } else {
+            setColor(color)
+        }
     }
 
     fun ripple(color: Int, radius: Float) =

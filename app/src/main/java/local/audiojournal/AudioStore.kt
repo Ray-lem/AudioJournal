@@ -27,6 +27,8 @@ data class Track(
     val duration: Long = 0L,
     val completed: Boolean = false,
     val sortRank: Long? = null,
+    val originalName: String = "",
+    val folderPath: String = "",
 )
 data class TrackTime(val track: Track, val millis: Long)
 data class WorkInfo(
@@ -57,7 +59,7 @@ fun orderedTracks(tracks: List<Track>, newestFirst: Boolean = false): List<Track
 }
 
 class AudioStore(private val context: Context) :
-    SQLiteOpenHelper(context, "audio-journal.db", null, 6) {
+    SQLiteOpenHelper(context, "audio-journal.db", null, 8) {
 
     companion object {
         private val libraryChanges = AtomicLong()
@@ -84,6 +86,8 @@ class AudioStore(private val context: Context) :
         addTrackProgress(db)
         addTrackOrder(db)
         addWorkInfo(db)
+        addWorkAssets(db)
+        addWorkFolders(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -92,6 +96,8 @@ class AudioStore(private val context: Context) :
         if (oldVersion < 4) addTrackProgress(db)
         if (oldVersion < 5) addTrackOrder(db)
         if (oldVersion < 6) addWorkInfo(db)
+        if (oldVersion < 7) addWorkAssets(db)
+        if (oldVersion < 8) addWorkFolders(db)
     }
 
     private fun addAlbums(db: SQLiteDatabase) {
@@ -121,28 +127,59 @@ class AudioStore(private val context: Context) :
         db.execSQL("ALTER TABLE albums ADD COLUMN platform TEXT NOT NULL DEFAULT ''")
     }
 
+    private fun addWorkAssets(db: SQLiteDatabase) {
+        db.execSQL("ALTER TABLE tracks ADD COLUMN original_name TEXT NOT NULL DEFAULT ''")
+        db.execSQL("CREATE TABLE work_assets (album_id TEXT NOT NULL, relative_path TEXT NOT NULL, kind TEXT NOT NULL, file_name TEXT NOT NULL, PRIMARY KEY(album_id, relative_path))")
+    }
+
+    private fun addWorkFolders(db: SQLiteDatabase) {
+        db.execSQL("ALTER TABLE tracks ADD COLUMN folder_path TEXT NOT NULL DEFAULT ''")
+        db.execSQL("CREATE TABLE work_folders (album_id TEXT NOT NULL, relative_path TEXT NOT NULL, PRIMARY KEY(album_id, relative_path))")
+        val paths = db.rawQuery(
+            "SELECT id, original_name FROM tracks WHERE album_id IS NOT NULL AND instr(original_name, '/') > 0", null
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) add(cursor.getString(0) to parentFolder(cursor.getString(1)))
+            }
+        }
+        for ((id, path) in paths) {
+            db.execSQL("UPDATE tracks SET folder_path = ? WHERE id = ?", arrayOf(path, id))
+        }
+    }
+
     fun tracks(): List<Track> = readableDatabase.rawQuery(
-        """SELECT id, title, artist, position, path, album_id, duration, completed, sort_rank
+        """SELECT id, title, artist, position, path, album_id, duration, completed, sort_rank, original_name, folder_path
             FROM tracks WHERE deleted = 0 ORDER BY rowid""", null
     ).use { cursor ->
         buildList {
             while (cursor.moveToNext()) {
                 add(Track(cursor.getString(0), cursor.getString(1), cursor.getString(2),
                     cursor.getLong(3), cursor.getString(4), cursor.getString(5), cursor.getLong(6),
-                    cursor.getInt(7) != 0, if (cursor.isNull(8)) null else cursor.getLong(8)))
+                    cursor.getInt(7) != 0, if (cursor.isNull(8)) null else cursor.getLong(8), cursor.getString(9),
+                    cursor.getString(10)))
             }
         }
     }
 
-    fun importAudio(uri: Uri, albumId: String?): ImportResult {
+    fun importAudio(uri: Uri, albumId: String?, folderName: String? = null): ImportResult {
         val resolver = context.contentResolver
         val source = canonicalDocument(uri)
         val existing = readableDatabase.rawQuery(
             "SELECT id, album_id, deleted FROM tracks WHERE source IN (?, ?)", arrayOf(source, uri.toString())
         ).use { if (it.moveToFirst()) Triple(it.getString(0), it.getString(1), it.getInt(2) != 0) else null }
         if (existing != null && !existing.third) {
+            if (folderName != null) {
+                val values = ContentValues().apply { put("original_name", folderName) }
+                if (writableDatabase.update("tracks", values, "id = ? AND original_name = ''", arrayOf(existing.first)) > 0) {
+                    libraryChanges.incrementAndGet()
+                }
+            }
             if (albumId != null && existing.second == null) {
-                val values = ContentValues().apply { put("album_id", albumId); putNull("sort_rank") }
+                val values = ContentValues().apply {
+                    put("album_id", albumId)
+                    put("folder_path", parentFolder(folderName.orEmpty()))
+                    putNull("sort_rank")
+                }
                 val moved = writableDatabase.update(
                     "tracks", values, "id = ? AND album_id IS NULL", arrayOf(existing.first)
                 )
@@ -151,12 +188,19 @@ class AudioStore(private val context: Context) :
                     return ImportResult.MOVED
                 }
             }
+            if (albumId != null && albumId == existing.second && !folderName.isNullOrBlank()) {
+                val parent = parentFolder(folderName)
+                val values = ContentValues().apply { put("folder_path", parent) }
+                if (writableDatabase.update(
+                    "tracks", values, "id = ? AND folder_path <> ?", arrayOf(existing.first, parent)
+                ) > 0) libraryChanges.incrementAndGet()
+            }
             return ImportResult.SKIPPED
         }
 
-        val filename = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { if (it.moveToFirst()) it.getString(0) else null }
-            ?.substringBeforeLast('.')?.takeIf { it.isNotBlank() } ?: "未命名音轨"
+        val originalName = folderName ?: resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { if (it.moveToFirst()) it.getString(0) else null }.orEmpty()
+        val filename = originalName.substringAfterLast('/').substringBeforeLast('.').ifBlank { "未命名音轨" }
         val id = existing?.first ?: UUID.randomUUID().toString()
         val audioDir = File(context.filesDir, "audio").apply { mkdirs() }
         val file = File(audioDir, UUID.randomUUID().toString())
@@ -169,6 +213,8 @@ class AudioStore(private val context: Context) :
                     put("deleted", 0)
                     put("path", file.name)
                     put("album_id", albumId)
+                    put("original_name", originalName)
+                    put("folder_path", if (albumId != null) parentFolder(folderName.orEmpty()) else "")
                     putNull("sort_rank")
                 }
                 check(writableDatabase.update("tracks", values, "id = ? AND deleted = 1", arrayOf(id)) == 1)
@@ -196,6 +242,8 @@ class AudioStore(private val context: Context) :
                 put("path", file.name)
                 put("album_id", albumId)
                 put("duration", duration.coerceAtLeast(0))
+                put("original_name", originalName)
+                put("folder_path", if (albumId != null) parentFolder(folderName.orEmpty()) else "")
             }
             writableDatabase.insertOrThrow("tracks", null, values)
             libraryChanges.incrementAndGet()
@@ -208,14 +256,29 @@ class AudioStore(private val context: Context) :
 
     fun file(track: Track): File = File(File(context.filesDir, "audio"), track.path)
 
-    fun deleteTrack(track: Track) {
+    fun deleteTracks(tracks: List<Track>) {
+        if (tracks.isEmpty()) return
+        val db = writableDatabase
+        val removed = mutableListOf<Track>()
         val values = ContentValues().apply { put("deleted", 1) }
-        val removed = writableDatabase.update(
-            "tracks", values, "id = ? AND deleted = 0", arrayOf(track.id)
-        )
-        if (removed > 0) {
+        db.beginTransaction()
+        try {
+            for (track in tracks) {
+                if (db.update("tracks", values, "id = ? AND deleted = 0", arrayOf(track.id)) > 0) {
+                    removed.add(track)
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        if (removed.isNotEmpty()) {
+            for (track in removed) {
+                val original = file(track)
+                original.delete()
+                wavCacheFile(context.cacheDir, original).delete()
+            }
             libraryChanges.incrementAndGet()
-            file(track).delete()
         }
     }
 
@@ -350,10 +413,14 @@ class AudioStore(private val context: Context) :
 
     fun deleteAlbum(album: Album) {
         val db = writableDatabase
+        val files: List<WorkAsset>
         db.beginTransaction()
         try {
-            val values = ContentValues().apply { putNull("album_id"); putNull("sort_rank") }
+            files = assets(album.id)
+            val values = ContentValues().apply { putNull("album_id"); put("folder_path", ""); putNull("sort_rank") }
             db.update("tracks", values, "album_id = ?", arrayOf(album.id))
+            db.delete("work_assets", "album_id = ?", arrayOf(album.id))
+            db.delete("work_folders", "album_id = ?", arrayOf(album.id))
             db.delete("albums", "id = ?", arrayOf(album.id))
             db.setTransactionSuccessful()
         } finally {
@@ -361,11 +428,12 @@ class AudioStore(private val context: Context) :
         }
         libraryChanges.incrementAndGet()
         album.cover?.let { coverFile(it).delete() }
+        files.forEach { assetFile(it).delete() }
     }
 
     private fun assignTracks(db: SQLiteDatabase, ids: Collection<String>, albumId: String?) {
         ids.forEach { id ->
-            db.execSQL("UPDATE tracks SET album_id = ?, sort_rank = NULL WHERE id = ? AND album_id IS NOT ?",
+            db.execSQL("UPDATE tracks SET album_id = ?, sort_rank = NULL, folder_path = '' WHERE id = ? AND album_id IS NOT ?",
                 arrayOf(albumId, id, albumId))
         }
     }
@@ -391,14 +459,131 @@ class AudioStore(private val context: Context) :
         libraryChanges.incrementAndGet()
     }
 
-    fun discardEmptyImport(id: String) {
+    fun discardEmptyImport(id: String, includeManual: Boolean = false) {
+        val sourceCheck = if (includeManual) "" else " AND source IS NOT NULL"
         val deleted = writableDatabase.delete("albums",
-            "id = ? AND source IS NOT NULL AND NOT EXISTS (SELECT 1 FROM tracks WHERE album_id = ?)",
-            arrayOf(id, id))
+            "id = ?$sourceCheck AND NOT EXISTS (SELECT 1 FROM tracks WHERE album_id = ?) AND NOT EXISTS (SELECT 1 FROM work_assets WHERE album_id = ?) AND NOT EXISTS (SELECT 1 FROM work_folders WHERE album_id = ?)",
+            arrayOf(id, id, id, id))
         if (deleted > 0) libraryChanges.incrementAndGet()
     }
 
     fun coverFile(name: String): File = File(File(context.filesDir, "covers"), name)
+
+    fun folders(albumId: String): List<String> = readableDatabase.query(
+        "work_folders", arrayOf("relative_path"), "album_id = ?", arrayOf(albumId), null, null, "relative_path COLLATE NOCASE"
+    ).use { cursor ->
+        buildList { while (cursor.moveToNext()) add(cursor.getString(0)) }
+    }
+
+    fun rememberFolders(albumId: String, paths: List<String>): Int {
+        if (paths.isEmpty()) return 0
+        val db = writableDatabase
+        var added = 0
+        db.beginTransaction()
+        try {
+            val exists = db.rawQuery("SELECT 1 FROM albums WHERE id = ?", arrayOf(albumId)).use { it.moveToFirst() }
+            if (exists) for (path in paths) {
+                val values = ContentValues().apply { put("album_id", albumId); put("relative_path", path) }
+                if (db.insertWithOnConflict("work_folders", null, values, SQLiteDatabase.CONFLICT_IGNORE) != -1L) added++
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        if (added > 0) libraryChanges.incrementAndGet()
+        return added
+    }
+
+    fun recentAlbumId(): String? = readableDatabase.rawQuery(
+        """SELECT a.id FROM listening AS l
+            JOIN tracks AS t ON t.id = l.track_id
+            JOIN albums AS a ON a.id = t.album_id
+            ORDER BY l.started DESC, l.rowid DESC LIMIT 1""", null
+    ).use { if (it.moveToFirst()) it.getString(0) else null }
+
+    fun assets(albumId: String): List<WorkAsset> = readableDatabase.query(
+        "work_assets", arrayOf("relative_path", "file_name", "kind"), "album_id = ?",
+        arrayOf(albumId), null, null, "relative_path COLLATE NOCASE"
+    ).use { cursor ->
+        buildList {
+            while (cursor.moveToNext()) {
+                add(WorkAsset(cursor.getString(0), cursor.getString(1), AssetKind.valueOf(cursor.getString(2))))
+            }
+        }
+    }
+
+    fun assetFile(asset: WorkAsset) = File(File(context.filesDir, "work-assets"), asset.fileName)
+
+    fun readScript(asset: WorkAsset): String {
+        val file = assetFile(asset)
+        if (file.length() > 4 * 1024 * 1024) throw IOException("文本文件太大")
+        return decodeScript(file.readBytes())
+    }
+
+    fun importAsset(albumId: String, item: FolderFile): Boolean {
+        val kind = assetKind(item.relativePath) ?: return false
+        val db = writableDatabase
+        val path = item.relativePath
+        val alreadyAdded = db.rawQuery(
+            "SELECT 1 FROM work_assets WHERE album_id = ? AND relative_path = ?", arrayOf(albumId, path)
+        ).use { it.moveToFirst() }
+        if (alreadyAdded) return false
+        val asset = WorkAsset(path, UUID.randomUUID().toString(), kind)
+        val file = assetFile(asset)
+        var added = false
+        try {
+            file.parentFile?.mkdirs()
+            context.contentResolver.openInputStream(item.uri)?.use { input ->
+                file.outputStream().use { input.copyTo(it) }
+            } ?: throw IOException("无法读取文件")
+            db.beginTransaction()
+            try {
+                val exists = db.rawQuery("SELECT 1 FROM albums WHERE id = ?", arrayOf(albumId)).use { it.moveToFirst() }
+                if (exists) {
+                    val values = ContentValues().apply {
+                        put("album_id", albumId)
+                        put("relative_path", path)
+                        put("file_name", asset.fileName)
+                        put("kind", kind.name)
+                    }
+                    added = db.insertWithOnConflict("work_assets", null, values, SQLiteDatabase.CONFLICT_IGNORE) != -1L
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        } catch (error: Exception) {
+            added = false
+            throw error
+        } finally {
+            if (!added) file.delete()
+        }
+        if (added) libraryChanges.incrementAndGet()
+        return added
+    }
+
+    fun useAssetAsCover(albumId: String, asset: WorkAsset) {
+        val cover = writeCover(Uri.fromFile(assetFile(asset)))
+        val db = writableDatabase
+        val previous: String?
+        try {
+            db.beginTransaction()
+            try {
+                previous = db.rawQuery("SELECT cover FROM albums WHERE id = ?", arrayOf(albumId))
+                    .use { if (it.moveToFirst()) it.getString(0) else null }
+                val values = ContentValues().apply { put("cover", cover.name) }
+                check(db.update("albums", values, "id = ?", arrayOf(albumId)) == 1)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        } catch (error: Exception) {
+            cover.delete()
+            throw error
+        }
+        previous?.let { coverFile(it).delete() }
+        libraryChanges.incrementAndGet()
+    }
 
     fun decodeCover(uri: Uri): Bitmap {
         val resolver = context.contentResolver

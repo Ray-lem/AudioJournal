@@ -7,11 +7,14 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.net.Uri
+import android.widget.Toast
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -21,6 +24,8 @@ import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import java.io.File
+import java.io.IOException
 
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
@@ -28,6 +33,8 @@ class PlaybackService : MediaSessionService() {
         val SLEEP_TIMER = SessionCommand("local.audiojournal.SLEEP_TIMER", Bundle.EMPTY)
         const val TIMER_MINUTES = "minutes"
         const val TIMER_REMAINING = "remaining"
+        @Volatile var wavRetryTrack: String? = null
+            private set
     }
 
     private lateinit var player: ExoPlayer
@@ -35,6 +42,8 @@ class PlaybackService : MediaSessionService() {
     private lateinit var store: AudioStore
     private val handler = Handler(Looper.getMainLooper())
     private var listening: Listening? = null
+    private var closed = false
+    private val attempts = mutableSetOf<String>()
     private var timerRemaining = 0L
     private var timerStarted: Long? = null
     private val timerExpired = Runnable {
@@ -98,6 +107,10 @@ class PlaybackService : MediaSessionService() {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) savePosition()
             }
+
+            override fun onPlayerError(error: PlaybackException) {
+                tryCompatibleWav(error)
+            }
         })
         val launch = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
@@ -143,8 +156,15 @@ class PlaybackService : MediaSessionService() {
                     val covers = store.albums().associateBy { it.id }
                     val playable = mediaItems.mapNotNull { item ->
                         tracks[item.mediaId]?.let { track ->
+                            val original = store.file(track)
+                            val adapted = compatibleFile(original).takeIf { it.length() > 44 }
                             item.buildUpon()
-                                .setUri(Uri.fromFile(store.file(track)))
+                                .setUri(Uri.fromFile(adapted ?: original))
+                                .apply {
+                                    if (adapted != null || track.originalName.endsWith(".wav", true)) {
+                                        setMimeType(MimeTypes.AUDIO_WAV)
+                                    }
+                                }
                                 .setMediaMetadata(MediaMetadata.Builder().setTitle(track.title)
                                     .setArtist(track.artist.takeIf { it.isNotBlank() })
                                     .setAlbumTitle(track.albumId?.let(covers::get)?.title)
@@ -160,6 +180,52 @@ class PlaybackService : MediaSessionService() {
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? =
         if (controllerInfo.isTrusted || controllerInfo.packageName == packageName) session else null
+
+    private fun compatibleFile(original: File) = wavCacheFile(cacheDir, original)
+
+    private fun tryCompatibleWav(error: PlaybackException) {
+        val item = player.currentMediaItem ?: return
+        val track = store.tracks().firstOrNull { it.id == item.mediaId } ?: return
+        val original = store.file(track)
+        val container = waveContainer(original) ?: return
+        if (item.localConfiguration?.uri?.path == compatibleFile(original).path) return
+        if (!attempts.add(track.id)) return
+        wavRetryTrack = track.id
+        Toast.makeText(this, "正在尝试兼容播放 WAV（$container）…", Toast.LENGTH_SHORT).show()
+        val savedPosition = player.currentPosition.coerceAtLeast(0)
+        val destination = compatibleFile(original)
+        Thread {
+            val result = runCatching {
+                if (destination.length() <= 44) {
+                    val pending = File.createTempFile("wav-", ".tmp", cacheDir)
+                    try {
+                        makeCompatibleWave(original, pending)
+                        if (!original.isFile) throw IOException("音轨已删除")
+                        if (!pending.renameTo(destination) && destination.length() <= 44) {
+                            throw IOException("无法保存兼容音频")
+                        }
+                    } finally {
+                        pending.delete()
+                    }
+                }
+            }
+            handler.post {
+                attempts.remove(track.id)
+                if (wavRetryTrack == track.id) wavRetryTrack = null
+                if (closed || player.currentMediaItem?.mediaId != track.id || player.playerError !== error) return@post
+                result.onSuccess {
+                    val index = player.currentMediaItemIndex
+                    player.replaceMediaItem(index, item.buildUpon().setUri(Uri.fromFile(destination))
+                        .setMimeType(MimeTypes.AUDIO_WAV).build())
+                    player.seekTo(index, savedPosition)
+                    player.prepare()
+                }.onFailure {
+                    val message = if (it is IOException) it.message else "音频编码无法转换"
+                    Toast.makeText(this, "WAV（$container）无法播放：${message ?: error.errorCodeName}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
 
     private fun timerLeft(): Long {
         val elapsed = timerStarted?.let { SystemClock.elapsedRealtime() - it } ?: 0L
@@ -209,6 +275,8 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        closed = true
+        if (wavRetryTrack in attempts) wavRetryTrack = null
         handler.removeCallbacks(checkpoint)
         handler.removeCallbacks(timerExpired)
         updateListening(allowContinue = false)
