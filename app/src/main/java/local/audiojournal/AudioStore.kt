@@ -29,6 +29,7 @@ data class Track(
     val sortRank: Long? = null,
     val originalName: String = "",
     val folderPath: String = "",
+    val hidden: Boolean = false,
 )
 data class TrackTime(val track: Track, val millis: Long)
 data class WorkInfo(
@@ -40,7 +41,7 @@ data class WorkInfo(
 )
 data class Album(
     val id: String, val title: String, val cover: String?,
-    val info: WorkInfo = WorkInfo(title), val hasWorkActors: Boolean = false,
+    val info: WorkInfo = WorkInfo(title), val hasWorkActors: Boolean = false, val hidden: Boolean = false,
 )
 data class Hearing(val start: Long, val end: Long, val millis: Long)
 enum class ImportResult { ADDED, MOVED, SKIPPED }
@@ -59,7 +60,7 @@ fun orderedTracks(tracks: List<Track>, newestFirst: Boolean = false): List<Track
 }
 
 class AudioStore(private val context: Context) :
-    SQLiteOpenHelper(context, "audio-journal.db", null, 8) {
+    SQLiteOpenHelper(context, "audio-journal.db", null, 10) {
 
     companion object {
         private val libraryChanges = AtomicLong()
@@ -88,6 +89,8 @@ class AudioStore(private val context: Context) :
         addWorkInfo(db)
         addWorkAssets(db)
         addWorkFolders(db)
+        addHiddenItems(db)
+        addFolderEditState(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -98,6 +101,8 @@ class AudioStore(private val context: Context) :
         if (oldVersion < 6) addWorkInfo(db)
         if (oldVersion < 7) addWorkAssets(db)
         if (oldVersion < 8) addWorkFolders(db)
+        if (oldVersion < 9) addHiddenItems(db)
+        if (oldVersion < 10) addFolderEditState(db)
     }
 
     private fun addAlbums(db: SQLiteDatabase) {
@@ -147,8 +152,20 @@ class AudioStore(private val context: Context) :
         }
     }
 
+    private fun addHiddenItems(db: SQLiteDatabase) {
+        db.execSQL("ALTER TABLE albums ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE tracks ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE work_assets ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE work_assets ADD COLUMN source_path TEXT")
+        db.execSQL("UPDATE work_assets SET source_path = relative_path")
+    }
+
+    private fun addFolderEditState(db: SQLiteDatabase) {
+        db.execSQL("ALTER TABLE tracks ADD COLUMN folder_edited INTEGER NOT NULL DEFAULT 0")
+    }
+
     fun tracks(): List<Track> = readableDatabase.rawQuery(
-        """SELECT id, title, artist, position, path, album_id, duration, completed, sort_rank, original_name, folder_path
+        """SELECT id, title, artist, position, path, album_id, duration, completed, sort_rank, original_name, folder_path, hidden
             FROM tracks WHERE deleted = 0 ORDER BY rowid""", null
     ).use { cursor ->
         buildList {
@@ -156,7 +173,7 @@ class AudioStore(private val context: Context) :
                 add(Track(cursor.getString(0), cursor.getString(1), cursor.getString(2),
                     cursor.getLong(3), cursor.getString(4), cursor.getString(5), cursor.getLong(6),
                     cursor.getInt(7) != 0, if (cursor.isNull(8)) null else cursor.getLong(8), cursor.getString(9),
-                    cursor.getString(10)))
+                    cursor.getString(10), cursor.getInt(11) != 0))
             }
         }
     }
@@ -192,7 +209,7 @@ class AudioStore(private val context: Context) :
                 val parent = parentFolder(folderName)
                 val values = ContentValues().apply { put("folder_path", parent) }
                 if (writableDatabase.update(
-                    "tracks", values, "id = ? AND folder_path <> ?", arrayOf(existing.first, parent)
+                    "tracks", values, "id = ? AND folder_edited = 0 AND folder_path <> ?", arrayOf(existing.first, parent)
                 ) > 0) libraryChanges.incrementAndGet()
             }
             return ImportResult.SKIPPED
@@ -211,6 +228,7 @@ class AudioStore(private val context: Context) :
             if (existing != null) {
                 val values = ContentValues().apply {
                     put("deleted", 0)
+                    put("hidden", 0)
                     put("path", file.name)
                     put("album_id", albumId)
                     put("original_name", originalName)
@@ -273,13 +291,15 @@ class AudioStore(private val context: Context) :
             db.endTransaction()
         }
         if (removed.isNotEmpty()) {
-            for (track in removed) {
-                val original = file(track)
-                original.delete()
-                wavCacheFile(context.cacheDir, original).delete()
-            }
+            removed.forEach(::removeTrackFile)
             libraryChanges.incrementAndGet()
         }
+    }
+
+    private fun removeTrackFile(track: Track) {
+        val original = file(track)
+        original.delete()
+        wavCacheFile(context.cacheDir, original).delete()
     }
 
     fun trackHistory(id: String): List<Hearing> = readableDatabase.rawQuery(
@@ -299,10 +319,12 @@ class AudioStore(private val context: Context) :
         sessions
     }
 
-    fun unfinishedAlbumTrack(albumId: String): String? = readableDatabase.rawQuery(
+    fun unfinishedAlbumTrack(albumId: String, includeHidden: Boolean = false): String? = readableDatabase.rawQuery(
         """SELECT t.id FROM tracks t LEFT JOIN listening l ON t.id = l.track_id
             WHERE t.album_id = ? AND t.deleted = 0 AND t.position > 0
-            GROUP BY t.id ORDER BY MAX(l.ended) DESC, t.rowid DESC LIMIT 1""", arrayOf(albumId)
+            AND (t.hidden = 0 OR ? = '1')
+            GROUP BY t.id ORDER BY MAX(l.ended) DESC, t.rowid DESC LIMIT 1""",
+        arrayOf(albumId, if (includeHidden) "1" else "0")
     ).use { if (it.moveToFirst()) it.getString(0) else null }
 
     fun updateTrack(id: String, title: String, voiceActors: String) {
@@ -316,14 +338,14 @@ class AudioStore(private val context: Context) :
     }
 
     fun albums(): List<Album> = readableDatabase.rawQuery(
-        "SELECT id, title, cover, actors, circle, purchase_date, platform FROM albums ORDER BY rowid DESC", null
+        "SELECT id, title, cover, actors, circle, purchase_date, platform, hidden FROM albums ORDER BY rowid DESC", null
     ).use { cursor ->
         buildList {
             while (cursor.moveToNext()) {
                 val title = cursor.getString(1)
                 val info = WorkInfo(title, cursor.getString(3).orEmpty(), cursor.getString(4),
                     cursor.getString(5), cursor.getString(6))
-                add(Album(cursor.getString(0), title, cursor.getString(2), info, !cursor.isNull(3)))
+                add(Album(cursor.getString(0), title, cursor.getString(2), info, !cursor.isNull(3), cursor.getInt(7) != 0))
             }
         }
     }
@@ -411,13 +433,21 @@ class AudioStore(private val context: Context) :
         libraryChanges.incrementAndGet()
     }
 
-    fun deleteAlbum(album: Album) {
+    fun deleteAlbum(album: Album, removeTracks: Boolean = false) {
         val db = writableDatabase
         val files: List<WorkAsset>
+        val audio: List<Track>
         db.beginTransaction()
         try {
             files = assets(album.id)
-            val values = ContentValues().apply { putNull("album_id"); put("folder_path", ""); putNull("sort_rank") }
+            audio = if (removeTracks) tracks().filter { it.albumId == album.id } else emptyList()
+            val values = ContentValues().apply {
+                putNull("album_id")
+                put("folder_path", "")
+                putNull("sort_rank")
+                if (removeTracks) put("deleted", 1)
+                if (album.hidden) put("hidden", 1)
+            }
             db.update("tracks", values, "album_id = ?", arrayOf(album.id))
             db.delete("work_assets", "album_id = ?", arrayOf(album.id))
             db.delete("work_folders", "album_id = ?", arrayOf(album.id))
@@ -429,6 +459,17 @@ class AudioStore(private val context: Context) :
         libraryChanges.incrementAndGet()
         album.cover?.let { coverFile(it).delete() }
         files.forEach { assetFile(it).delete() }
+        audio.forEach(::removeTrackFile)
+    }
+
+    fun setAlbumHidden(id: String, hidden: Boolean) = setHidden("albums", "id = ?", arrayOf(id), hidden)
+    fun setTrackHidden(id: String, hidden: Boolean) = setHidden("tracks", "id = ?", arrayOf(id), hidden)
+    fun setAssetHidden(albumId: String, asset: WorkAsset, hidden: Boolean) =
+        setHidden("work_assets", "album_id = ? AND file_name = ?", arrayOf(albumId, asset.fileName), hidden)
+
+    private fun setHidden(table: String, where: String, args: Array<String>, hidden: Boolean) {
+        val values = ContentValues().apply { put("hidden", if (hidden) 1 else 0) }
+        if (writableDatabase.update(table, values, where, args) > 0) libraryChanges.incrementAndGet()
     }
 
     private fun assignTracks(db: SQLiteDatabase, ids: Collection<String>, albumId: String?) {
@@ -494,20 +535,54 @@ class AudioStore(private val context: Context) :
         return added
     }
 
+    fun renameFolder(albumId: String, current: String, name: String) {
+        require(current.isNotEmpty())
+        require(name.isNotBlank() && name != "." && name != ".." && '/' !in name && '\\' !in name) {
+            "请输入有效的文件夹名称。"
+        }
+        val parent = parentFolder(current)
+        val target = if (parent.isEmpty()) name else "$parent/$name"
+        if (current == target) return
+
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val files = assets(albumId)
+            val siblings = workFolderContents(parent, folders(albumId), tracks().filter { it.albumId == albumId }, files)
+            require(current in siblings.directories) { "找不到这个文件夹。" }
+            require(target !in siblings.directories && siblings.files.none { it.relativePath == target }) {
+                "这个位置已有同名文件或文件夹。"
+            }
+            val args = arrayOf(target, current, albumId, current, current, current)
+            db.execSQL("""UPDATE work_folders SET relative_path = ? || substr(relative_path, length(?) + 1)
+                WHERE album_id = ? AND (relative_path = ? OR substr(relative_path, 1, length(?) + 1) = ? || '/')""", args)
+            db.execSQL("""UPDATE tracks SET folder_path = ? || substr(folder_path, length(?) + 1), folder_edited = 1
+                WHERE album_id = ? AND deleted = 0 AND (folder_path = ? OR substr(folder_path, 1, length(?) + 1) = ? || '/')""", args)
+            db.execSQL("""UPDATE work_assets SET relative_path = ? || substr(relative_path, length(?) + 1),
+                source_path = COALESCE(source_path, relative_path)
+                WHERE album_id = ? AND (relative_path = ? OR substr(relative_path, 1, length(?) + 1) = ? || '/')""", args)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        libraryChanges.incrementAndGet()
+    }
+
     fun recentAlbumId(): String? = readableDatabase.rawQuery(
         """SELECT a.id FROM listening AS l
             JOIN tracks AS t ON t.id = l.track_id
             JOIN albums AS a ON a.id = t.album_id
+            WHERE t.hidden = 0 AND a.hidden = 0 AND t.deleted = 0
             ORDER BY l.started DESC, l.rowid DESC LIMIT 1""", null
     ).use { if (it.moveToFirst()) it.getString(0) else null }
 
     fun assets(albumId: String): List<WorkAsset> = readableDatabase.query(
-        "work_assets", arrayOf("relative_path", "file_name", "kind"), "album_id = ?",
+        "work_assets", arrayOf("relative_path", "file_name", "kind", "hidden"), "album_id = ?",
         arrayOf(albumId), null, null, "relative_path COLLATE NOCASE"
     ).use { cursor ->
         buildList {
             while (cursor.moveToNext()) {
-                add(WorkAsset(cursor.getString(0), cursor.getString(1), AssetKind.valueOf(cursor.getString(2))))
+                add(WorkAsset(cursor.getString(0), cursor.getString(1), AssetKind.valueOf(cursor.getString(2)), cursor.getInt(3) != 0))
             }
         }
     }
@@ -525,7 +600,8 @@ class AudioStore(private val context: Context) :
         val db = writableDatabase
         val path = item.relativePath
         val alreadyAdded = db.rawQuery(
-            "SELECT 1 FROM work_assets WHERE album_id = ? AND relative_path = ?", arrayOf(albumId, path)
+            "SELECT 1 FROM work_assets WHERE album_id = ? AND (relative_path = ? OR source_path = ?)",
+            arrayOf(albumId, path, path)
         ).use { it.moveToFirst() }
         if (alreadyAdded) return false
         val asset = WorkAsset(path, UUID.randomUUID().toString(), kind)
@@ -690,8 +766,7 @@ class AudioStore(private val context: Context) :
         // Count only the part of each playback interval inside this calendar month.
         val sql = """SELECT t.id, t.title, t.artist, t.position, t.path, t.album_id,
             SUM(MIN(l.ended, CAST(? AS INTEGER)) - MAX(l.started, CAST(? AS INTEGER))) AS total
-            FROM listening l JOIN tracks t ON t.id = l.track_id
-            WHERE l.started < CAST(? AS INTEGER) AND l.ended > CAST(? AS INTEGER)
+            $visibleListening
             GROUP BY t.id ORDER BY total DESC"""
         return readableDatabase.rawQuery(
             sql, arrayOf(end.toString(), start.toString(), end.toString(), start.toString())
@@ -707,12 +782,16 @@ class AudioStore(private val context: Context) :
     }
 
     fun listeningIntervals(start: Long, end: Long): List<Pair<Long, Long>> = readableDatabase.rawQuery(
-        """SELECT started, ended FROM listening
-            WHERE started < CAST(? AS INTEGER) AND ended > CAST(? AS INTEGER)""",
+        "SELECT l.started, l.ended $visibleListening",
         arrayOf(end.toString(), start.toString())
     ).use { cursor ->
         buildList {
             while (cursor.moveToNext()) add(cursor.getLong(0) to cursor.getLong(1))
         }
     }
+
+    private val visibleListening = """FROM listening l JOIN tracks t ON t.id = l.track_id
+        LEFT JOIN albums a ON a.id = t.album_id
+        WHERE l.started < CAST(? AS INTEGER) AND l.ended > CAST(? AS INTEGER)
+        AND t.hidden = 0 AND COALESCE(a.hidden, 0) = 0"""
 }

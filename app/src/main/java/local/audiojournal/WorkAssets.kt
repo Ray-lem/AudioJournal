@@ -7,7 +7,7 @@ import java.text.Normalizer
 import java.util.Locale
 
 enum class AssetKind { IMAGE, PDF, CAPTION }
-data class WorkAsset(val relativePath: String, val fileName: String, val kind: AssetKind) {
+data class WorkAsset(val relativePath: String, val fileName: String, val kind: AssetKind, val hidden: Boolean = false) {
     val title get() = relativePath.substringAfterLast('/')
 }
 

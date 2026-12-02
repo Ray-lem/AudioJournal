@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -70,6 +71,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var librarySections: LinearLayout
     private lateinit var albumSection: Button
     private lateinit var unfiledSection: Button
+    private lateinit var statsSection: Button
     private lateinit var selectionBar: LinearLayout
     private lateinit var selectionCount: TextView
     private lateinit var moveSelection: Button
@@ -79,6 +81,8 @@ class MainActivity : ComponentActivity() {
     private var albums = emptyList<Album>()
     private var unfiled = emptyList<Track>()
     private var showUnfiled = false
+    private var showHidden = false
+    private var hiddenAlbumIds = emptySet<String>()
     private var loadedLibraryRevision = -1L
     private var loadedProgressRevision = -1L
     private val progressBars = mutableMapOf<String, Pair<TrackProgressMark, TextView>>()
@@ -100,7 +104,8 @@ class MainActivity : ComponentActivity() {
         override fun handleOnBackPressed() {
             if (tab == 0 && selectingTracks) endSelection()
             else if (tab == 0 && openedFolderPath.isNotEmpty()) openWorkFolder(parentFolder(openedFolderPath))
-            else openAlbum(null)
+            else if (tab == 0 && openedAlbumId != null) openAlbum(null)
+            else showHome()
         }
     }
     private var tab = 0
@@ -165,6 +170,7 @@ class MainActivity : ComponentActivity() {
         expandedCredit = savedInstanceState?.getString("expandedCredit")
         store = AudioStore(applicationContext)
         openedAlbumId = savedInstanceState?.getString("album")
+        showHidden = savedInstanceState?.getBoolean("hiddenLibrary") == true
         openedFolderPath = savedInstanceState?.getString("folder").orEmpty()
         audioTargetId = savedInstanceState?.getString("audioTarget")
         pendingWorkName = savedInstanceState?.getString("pendingWorkName")
@@ -191,21 +197,23 @@ class MainActivity : ComponentActivity() {
             insets
         }
         root.addView(row().apply {
+            addView(GlyphButton(this@MainActivity, PlayerGlyph.HOME, "返回音频库首页", ink).apply {
+                iconDp = 22
+                setOnClickListener { showHome() }
+            }, LinearLayout.LayoutParams(dp(42), dp(44)))
             addView(GlyphButton(this@MainActivity, PlayerGlyph.SETTINGS, "设置", ink).apply {
                 iconDp = 22
                 setOnClickListener { showDrawer() }
             }, LinearLayout.LayoutParams(dp(42), dp(44)))
-            addView(GlyphButton(this@MainActivity, PlayerGlyph.HOME, "返回音频库首页", ink).apply {
-                iconDp = 22
-                setOnClickListener { openAlbum(null) }
-            }, LinearLayout.LayoutParams(dp(42), dp(44)))
             addView(label("音轨日记", 27, ink, true).apply { setPadding(dp(8), 0, 0, 0) }, weight())
         })
-        albumSection = button("作品") { selectLibrarySection(unfiled = false) }
-        unfiledSection = button("未分类音轨") { selectLibrarySection(unfiled = true) }
+        albumSection = sectionButton("作品") { selectLibrarySection(unfiled = false) }
+        unfiledSection = sectionButton("未分类音轨") { selectLibrarySection(unfiled = true) }
+        statsSection = sectionButton("收听统计") { openStats() }
         librarySections = row().apply {
             addView(albumSection, weight().apply { marginEnd = dp(6) })
             addView(unfiledSection, weight())
+            addView(statsSection, weight().apply { marginStart = dp(6) })
         }
         root.addView(librarySections, spaced(4))
         selectionCount = label("", 14, ink, true)
@@ -280,6 +288,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("album", openedAlbumId)
+        outState.putBoolean("hiddenLibrary", showHidden)
         outState.putString("folder", openedFolderPath)
         if (!savingWork) workEditor?.let { outState.putBundle("workEditor", it.bundle()) }
         outState.putString("audioTarget", audioTargetId)
@@ -322,7 +331,8 @@ class MainActivity : ComponentActivity() {
             showLibrary()
         } else {
             recentBox = null
-            librarySections.visibility = View.GONE
+            librarySections.visibility = if (index == 1) View.VISIBLE else View.GONE
+            if (index == 1) updateSections()
             progressBars.clear()
             updateSelectionBar()
             if (index == 2) showCreditDirectory() else refreshStats(force = true)
@@ -334,7 +344,8 @@ class MainActivity : ComponentActivity() {
         val revision = AudioStore.libraryRevision
         tracks = store.tracks()
         albums = store.albums()
-        unfiled = orderedTracks(unfiledTracks(tracks, albums), newestFirst = true)
+        hiddenAlbumIds = albums.filter { it.hidden }.mapTo(HashSet()) { it.id }
+        unfiled = orderedTracks(unfiledTracks(tracks, albums).filterNot { it.hidden }, newestFirst = true)
         selectedTrackIds.retainAll(tracks.mapTo(HashSet()) { it.id })
         loadedLibraryRevision = revision
     }
@@ -350,8 +361,20 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun selectLibrarySection(unfiled: Boolean) {
+        endSelection(render = false)
         showUnfiled = unfiled
         openAlbum(null)
+    }
+
+    private fun showHome() {
+        showHidden = false
+        selectLibrarySection(unfiled = false)
+    }
+
+    private fun openStats() {
+        showHidden = false
+        endSelection(render = false)
+        showTab(1)
     }
 
     private fun openAlbum(id: String?) {
@@ -381,8 +404,12 @@ class MainActivity : ComponentActivity() {
             val tiles = listOf(
                 SettingsTile("＋", "导入", enabled = !importing) { showImportOptions(album?.id) },
                 SettingsTile("▤", "新建作品") { editWork() },
-                SettingsTile("▥", "收听统计") { showTab(1) },
-                SettingsTile("⌕", "声优 / 社团检索") { showTab(2) },
+                SettingsTile("▥", "收听统计") { openStats() },
+                SettingsTile("◌", "查看隐藏作品") {
+                    showHidden = true
+                    selectLibrarySection(unfiled = false)
+                },
+                SettingsTile("⌕", "声优 / 社团检索") { showHidden = false; showTab(2) },
                 SettingsTile("◐", "界面颜色") { showThemeColors() },
                 SettingsTile("◷", "定时关闭") { showSleepTimer() },
                 SettingsTile("◉", "模糊作品封面", if (appearance.blurCovers) "已开启" else "已关闭") {
@@ -473,7 +500,8 @@ class MainActivity : ComponentActivity() {
         content.addView(search, spaced(9))
         val results = column()
         content.addView(results, spaced(4))
-        val entries = creditIndex(albums, tracks, store.stats(Long.MIN_VALUE, Long.MAX_VALUE), creditCircles)
+        val entries = creditIndex(albums.filterNot { it.hidden }, tracks.filterNot { it.hidden || it.albumId in hiddenAlbumIds },
+            store.stats(Long.MIN_VALUE, Long.MAX_VALUE), creditCircles)
 
         fun renderResults() {
             results.removeAllViews()
@@ -685,7 +713,7 @@ class MainActivity : ComponentActivity() {
         recentBox = null
         progressBars.clear()
         loadedProgressRevision = -1L
-        val album = albums.firstOrNull { it.id == openedAlbumId }
+        val album = albums.firstOrNull { it.id == openedAlbumId && it.hidden == showHidden }
         if (album == null) {
             openedAlbumId = null
             openedFolderPath = ""
@@ -697,25 +725,26 @@ class MainActivity : ComponentActivity() {
             refreshTrackProgress()
             return
         }
-        albumSection.text = "作品 (${albums.size})"
-        unfiledSection.text = "未分类音轨 (${unfiled.size})"
-        styleSection(albumSection, !showUnfiled)
-        styleSection(unfiledSection, showUnfiled)
+        updateSections()
         if (importing) content.addView(label("正在导入音频…", 14, muted), spaced(6))
         if (showUnfiled) {
-            if (unfiled.isEmpty()) {
-                content.addView(label("还没有未分类音轨。", 16, muted), spaced(14))
+            val items = if (showHidden) orderedTracks(tracks.filter { it.hidden }, newestFirst = true) else unfiled
+            if (items.isEmpty()) {
+                content.addView(label(if (showHidden) "还没有单独隐藏的音轨。" else "还没有未分类音轨。", 14, muted), spaced(14))
             }
-            unfiled.forEach(::showTrack)
+            items.forEach(::showTrack)
             refreshTrackProgress()
             return
         }
-        if (albums.isEmpty()) content.addView(label("还没有作品。", 16, muted), spaced(14))
-        recentBox = column().also { content.addView(it) }
-        recentRevision = -1L
-        recentShown = null
-        refreshRecent()
-        albums.chunked(2).forEach { pair ->
+        val visible = albums.filter { it.hidden == showHidden }
+        if (visible.isEmpty()) content.addView(label(if (showHidden) "还没有隐藏作品。" else "还没有作品。", 14, muted), spaced(14))
+        if (!showHidden) {
+            recentBox = column().also { content.addView(it) }
+            recentRevision = -1L
+            recentShown = null
+            refreshRecent()
+        }
+        visible.chunked(2).forEach { pair ->
             val gridRow = row().apply { gravity = Gravity.TOP }
             pair.forEachIndexed { index, item ->
                 gridRow.addView(albumTile(item), weight().apply {
@@ -724,6 +753,13 @@ class MainActivity : ComponentActivity() {
             }
             if (pair.size == 1) gridRow.addView(View(this), weight())
             content.addView(gridRow, spaced(10))
+        }
+        if (showHidden) {
+            for (work in albums.filterNot { it.hidden }) {
+                val files = store.assets(work.id).filter { it.hidden }
+                if (files.isNotEmpty()) content.addView(label("${work.title} · 隐藏文件", 13, muted, true), spaced(12))
+                files.forEach { showWorkFile(work, it) }
+            }
         }
     }
 
@@ -756,6 +792,7 @@ class MainActivity : ComponentActivity() {
             addView(label("›", 20, muted))
             isFocusable = true
             setOnClickListener { openAlbum(album.id) }
+            setOnLongClickListener { albumOptions(album); true }
         }, spaced(6))
     }
 
@@ -763,6 +800,22 @@ class MainActivity : ComponentActivity() {
         button.isSelected = selected
         button.setTextColor(if (selected) Color.WHITE else ink)
         button.background = appearance.ripple(if (selected) green else pale, dp(22).toFloat())
+    }
+
+    private fun updateSections() {
+        albumSection.text = if (showHidden) "隐藏作品" else "作品"
+        unfiledSection.text = if (showHidden) "隐藏音轨" else "未分类音轨"
+        statsSection.visibility = if (showHidden) View.GONE else View.VISIBLE
+        styleSection(albumSection, tab == 0 && !showUnfiled)
+        styleSection(unfiledSection, tab == 0 && showUnfiled)
+        styleSection(statsSection, tab == 1)
+    }
+
+    private fun sectionButton(title: String, action: () -> Unit) = button(title, action = action).apply {
+        textSize = 12f
+        minHeight = 0
+        minimumHeight = dp(38)
+        setPadding(dp(5), dp(3), dp(5), dp(3))
     }
 
     private fun beginSelection(track: Track) {
@@ -782,7 +835,7 @@ class MainActivity : ComponentActivity() {
         selectionCount.text = "已选 ${selectedTrackIds.size} 条"
         moveSelection.isEnabled = selectedTrackIds.isNotEmpty()
         deleteSelection.isEnabled = selectedTrackIds.isNotEmpty()
-        backToHome.isEnabled = tab != 0 || selectingTracks || openedAlbumId != null
+        backToHome.isEnabled = tab != 0 || selectingTracks || openedAlbumId != null || showHidden
     }
 
     private fun albumTile(album: Album): View = column().apply {
@@ -818,7 +871,7 @@ class MainActivity : ComponentActivity() {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }, spaced(6))
-        val credits = workVoiceActors(album, tracks.filter { it.albumId == album.id })
+        val credits = workVoiceActors(album, tracks.filter { it.albumId == album.id && (album.hidden || !it.hidden) })
         if (credits.isNotEmpty()) addView(label(credits.joinToString("；"), 12, muted).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -828,9 +881,8 @@ class MainActivity : ComponentActivity() {
     private fun showAlbum(album: Album) {
         val top = row()
         top.addView(button("〈 全部作品") { selectLibrarySection(unfiled = false) })
-        top.addView(button("编辑作品信息") { editWork(album) })
         content.addView(top)
-        val inside = orderedTracks(tracks.filter { it.albumId == album.id })
+        val inside = orderedTracks(tracks.filter { it.albumId == album.id && (album.hidden || !it.hidden) })
         val info = album.info
         val actors = workVoiceActors(album, inside)
         content.addView(row().apply {
@@ -851,10 +903,11 @@ class MainActivity : ComponentActivity() {
                     maxLines = 2
                     ellipsize = TextUtils.TruncateAt.END
                 })
+                val secondary = listOf(info.circle, info.platform).filter(String::isNotBlank)
+                if (secondary.isNotEmpty()) addView(label(secondary.joinToString(" · "), 11, muted))
             }, weight())
         }, spaced(6))
-        val details = listOf("社团" to info.circle,
-            "购买日" to info.purchaseDate, "购买平台" to info.platform).filter { it.second.isNotBlank() }
+        val details = listOf("购买日" to info.purchaseDate).filter { it.second.isNotBlank() }
         if (details.isNotEmpty()) content.addView(card().apply {
             for ((name, value) in details) addView(row().apply {
                 addView(label(name, 13, muted), LinearLayout.LayoutParams(dp(72), -2))
@@ -863,7 +916,7 @@ class MainActivity : ComponentActivity() {
         }, spaced(8))
         if (inside.isNotEmpty() && !selectingTracks) {
             content.addView(button("继续播放作品", primary = true) {
-                val id = store.unfinishedAlbumTrack(album.id) ?: inside.first().id
+                val id = store.unfinishedAlbumTrack(album.id, includeHidden = album.hidden) ?: inside.first().id
                 startTrack(id)
             }, spaced(6))
         }
@@ -873,7 +926,7 @@ class MainActivity : ComponentActivity() {
 
     private fun showWorkDirectory(album: Album, tracks: List<Track>) {
         val path = openedFolderPath
-        val contents = workFolderContents(path, store.folders(album.id), tracks, store.assets(album.id))
+        val contents = workFolderContents(path, store.folders(album.id), tracks, store.assets(album.id).filter { album.hidden || !it.hidden })
         if (path.isNotEmpty()) {
             content.addView(button("〈 上一级  /  ${path.substringAfterLast('/')}") {
                 openWorkFolder(parentFolder(path))
@@ -892,10 +945,17 @@ class MainActivity : ComponentActivity() {
                 addView(label("›", 18, muted))
                 isFocusable = true
                 setOnClickListener { openWorkFolder(folder) }
+                setOnLongClickListener {
+                    showActions(folder.substringAfterLast('/'), listOf(MenuAction("重命名文件夹") { editFolderName(album, folder) }))
+                    true
+                }
             }, spaced(5))
         }
         contents.tracks.forEach(::showTrack)
-        for (asset in contents.files) {
+        for (asset in contents.files) showWorkFile(album, asset)
+    }
+
+    private fun showWorkFile(album: Album, asset: WorkAsset) {
             val item = row().apply {
                 background = appearance.ripple(paper, dp(16).toFloat())
                 setPadding(dp(12), dp(10), dp(12), dp(10))
@@ -911,14 +971,33 @@ class MainActivity : ComponentActivity() {
                 }, weight())
                 isFocusable = true
                 setOnClickListener { openWorkAsset(this@MainActivity, appearance, store, asset) }
-                if (asset.kind == AssetKind.IMAGE) setOnLongClickListener {
-                    AlertDialog.Builder(this@MainActivity).setTitle(asset.title)
-                        .setItems(arrayOf("设为作品封面")) { _, _ -> setImageCover(album.id, asset) }
-                        .setNegativeButton("取消", null).show()
+                setOnLongClickListener {
+                    showActions(asset.title, buildList {
+                        if (asset.kind == AssetKind.IMAGE) add(MenuAction("设为作品封面") { setImageCover(album.id, asset) })
+                        add(MenuAction(if (asset.hidden) "移出隐藏" else "隐藏文件") {
+                            changeVisibility(asset.hidden) { store.setAssetHidden(album.id, asset, !asset.hidden) }
+                        })
+                    })
                     true
                 }
             }
             content.addView(item, spaced(6))
+    }
+
+    private fun editFolderName(album: Album, folder: String) {
+        val name = field("文件夹名称", folder.substringAfterLast('/')).apply { setSingleLine(true); selectAll() }
+        val dialog = AlertDialog.Builder(this).setTitle("重命名文件夹")
+            .setView(column().apply { setPadding(dp(20), 0, dp(20), 0); addView(name) })
+            .setNegativeButton("取消", null).setPositiveButton("保存", null).show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            runCatching { store.renameFolder(album.id, folder, name.text.toString().trim()) }
+                .onSuccess {
+                    dialog.dismiss()
+                    syncLibrary()
+                    updatePlayer()
+                }.onFailure {
+                    name.error = if (it is IllegalArgumentException) it.message else "无法保存文件夹名称。"
+                }
         }
     }
 
@@ -1020,21 +1099,26 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showTrackOptions(track: Track) {
-        AlertDialog.Builder(this).setTitle(track.title)
-            .setItems(arrayOf("编辑音轨", "调整音轨顺序", "收听历史", "多选音轨", "删除音轨")) { _, index ->
-                when (index) {
-                    0 -> editTrack(track)
-                    1 -> reorderFrom(track)
-                    2 -> showTrackHistory(track)
-                    3 -> beginSelection(track)
-                    4 -> confirmDeleteTracks(listOf(track))
+        showActions(track.title, buildList {
+            add(MenuAction("编辑音轨") { editTrack(track) })
+            add(MenuAction("调整音轨顺序") { reorderFrom(track) })
+            add(MenuAction("收听历史") { showTrackHistory(track) })
+            add(MenuAction("多选音轨") { beginSelection(track) })
+            add(MenuAction(if (track.hidden) "移出隐藏" else "隐藏音轨") {
+                changeVisibility(track.hidden) {
+                    store.setTrackHidden(track.id, !track.hidden)
+                    if (!track.hidden) removeFromQueue(listOf(track.id))
                 }
-            }.setNegativeButton("返回", null).show()
+            })
+            add(MenuAction("删除音轨", destructive = true) { confirmDeleteTracks(listOf(track)) })
+        })
     }
 
     private fun reorderFrom(track: Track) {
         val albumId = albums.firstOrNull { it.id == track.albumId }?.id
-        val included = if (albumId == null) unfiled else orderedTracks(tracks.filter { it.albumId == albumId })
+        val included = if (albumId == null) {
+            if (showHidden) orderedTracks(tracks.filter { it.hidden && it.albumId == null }) else unfiled
+        } else orderedTracks(tracks.filter { it.albumId == albumId && (albumId in hiddenAlbumIds || it.hidden == track.hidden) })
         if (included.size < 2) {
             toast("至少需要两条音轨才能排序。")
             return
@@ -1085,20 +1169,23 @@ class MainActivity : ComponentActivity() {
         AlertDialog.Builder(this).setTitle("删除${selected.size}条音轨？")
             .setMessage("$description 会从音频库移除。手机里的原文件和过去的收听统计会保留。")
             .setNegativeButton("取消", null).setPositiveButton("删除") { _, _ ->
-                val ids = selected.mapTo(HashSet()) { it.id }
-                controller?.let { player ->
-                    if (player.currentMediaItem?.mediaId in ids) player.pause()
-                    val indexes = (0 until player.mediaItemCount).reversed().filter {
-                        player.getMediaItemAt(it).mediaId in ids
-                    }
-                    indexes.forEach(player::removeMediaItem)
-                }
                 store.deleteTracks(selected)
+                removeFromQueue(selected.map { it.id })
                 endSelection(render = false)
                 reloadLibrary()
                 showLibrary()
                 updatePlayer()
             }.show()
+    }
+
+    private fun removeFromQueue(ids: Collection<String>) {
+        val player = controller ?: return
+        if (ids.isEmpty()) return
+        val excluded = ids.toHashSet()
+        if (player.currentMediaItem?.mediaId in excluded) player.pause()
+        if (!player.isCommandAvailable(Player.COMMAND_CHANGE_MEDIA_ITEMS)) return
+        val indexes = (0 until player.mediaItemCount).reversed().filter { player.getMediaItemAt(it).mediaId in excluded }
+        indexes.forEach(player::removeMediaItem)
     }
 
     private fun pickAudio(albumId: String?) {
@@ -1223,7 +1310,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun chooseAlbum(selected: List<Track>) {
-        val destinations = albums.toList()
+        val destinations = albums.filter { it.hidden == showHidden }
         val options = listOf("＋ 新建作品", "移到未分类音轨") + destinations.map { it.title }
         val ids = selected.map { it.id }
         AlertDialog.Builder(this).setTitle("移动 ${selected.size} 条音轨到")
@@ -1268,25 +1355,57 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun albumOptions(album: Album) {
-        AlertDialog.Builder(this).setTitle(album.title)
-            .setItems(arrayOf("编辑作品信息", "删除作品")) { _, index ->
-                if (index == 0) editWork(album) else confirmDeleteAlbum(album)
-            }.setNegativeButton("取消", null).show()
+        showActions(album.title, listOf(
+            MenuAction("编辑作品信息") { editWork(album) },
+            MenuAction(if (album.hidden) "移出隐藏" else "隐藏作品") {
+                changeVisibility(album.hidden) {
+                    store.setAlbumHidden(album.id, !album.hidden)
+                    if (!album.hidden) removeFromQueue(tracks.filter { it.albumId == album.id }.map { it.id })
+                }
+            },
+            MenuAction("删除作品", destructive = true) { confirmDeleteAlbum(album) },
+        ))
     }
 
     private fun confirmDeleteAlbum(album: Album) {
-        AlertDialog.Builder(this).setTitle("删除这个作品？")
-            .setMessage("「${album.title}」的音轨会移到「未分类音轨」，播放进度和收听记录会保留。")
-            .setNegativeButton("取消", null).setPositiveButton("删除作品") { _, _ ->
-                val active = controller?.currentMediaItem?.mediaId
-                if (tracks.any { it.id == active && it.albumId == album.id } &&
-                    controller?.repeatMode == Player.REPEAT_MODE_ALL
-                ) controller?.repeatMode = Player.REPEAT_MODE_OFF
-                store.deleteAlbum(album)
-                reloadLibrary()
-                selectLibrarySection(unfiled = unfiled.isNotEmpty())
-                updatePlayer()
-            }.show()
+        fun delete(removeTracks: Boolean) {
+            val ids = tracks.filter { it.albumId == album.id }.map { it.id }
+            if (!runCatching {
+                    store.deleteAlbum(album, removeTracks)
+                    if (removeTracks) removeFromQueue(ids)
+                    else if (controller?.currentMediaItem?.mediaId in ids && controller?.repeatMode == Player.REPEAT_MODE_ALL) {
+                        controller?.repeatMode = Player.REPEAT_MODE_OFF
+                    }
+                }.onFailure { toast("无法删除这个作品。") }.isSuccess) return
+            reloadLibrary()
+            selectLibrarySection(unfiled = !removeTracks)
+            updatePlayer()
+        }
+        showActions("删除「${album.title}」？", listOf(
+            MenuAction("仅删除作品，保留音轨", "音轨移到${if (album.hidden) "隐藏音轨" else "未分类音轨"}，保留进度。") { delete(false) },
+            MenuAction("删除作品及全部音轨", "移除 App 内的作品、文件和音轨。", destructive = true) { delete(true) },
+        ), "手机里的原文件会保留。")
+    }
+
+    private fun applyVisibility(change: () -> Unit): Boolean =
+        runCatching(change).fold(
+            onSuccess = { syncLibrary(); updatePlayer(); true },
+            onFailure = { toast("无法更改隐藏状态。"); false }
+        )
+
+    private fun changeVisibility(wasHidden: Boolean, change: () -> Unit) {
+        val preferences = getSharedPreferences("hidden-library", MODE_PRIVATE)
+        val today = LocalDate.now().toString()
+        if (wasHidden || preferences.getString("skip-warning-date", null) == today) {
+            applyVisibility(change)
+            return
+        }
+        val skip = CheckBox(this).apply { text = "今天不再提示" }
+        showActions("移到隐藏内容？", listOf(MenuAction("确认隐藏") {
+            if (applyVisibility(change) && skip.isChecked) {
+                preferences.edit().putString("skip-warning-date", today).apply()
+            }
+        }), "隐藏内容及相关收听记录会从收听统计和 CSV 中排除。可在设置 → 查看隐藏作品中恢复。", skip)
     }
 
     private fun editWork(album: Album? = null, trackIds: List<String> = emptyList(), draft: Bundle? = null) {
@@ -1393,8 +1512,9 @@ class MainActivity : ComponentActivity() {
         val player = controller ?: run { toast("播放器正在连接"); return }
         val library = store.tracks()
         val track = library.firstOrNull { it.id == id } ?: return
-        val queue = if (track.albumId == null) listOf(track)
-            else orderedTracks(library.filter { it.albumId == track.albumId })
+        val privateWork = track.albumId in hiddenAlbumIds
+        val queue = if (track.albumId == null || (track.hidden && !privateWork)) listOf(track)
+            else orderedTracks(library.filter { it.albumId == track.albumId && (privateWork || !it.hidden) })
         val index = queue.indexOfFirst { it.id == id }
         val matchingQueue = player.mediaItemCount == queue.size &&
             queue.indices.all { player.getMediaItemAt(it).mediaId == queue[it].id }
@@ -1420,7 +1540,7 @@ class MainActivity : ComponentActivity() {
         val player = controller
         val activeId = player?.currentMediaItem?.mediaId
         val track = tracks.firstOrNull { it.id == (activeId ?: store.currentTrackId()) }
-        if (track == null) {
+        if (track == null || (!showHidden && (track.hidden || track.albumId in hiddenAlbumIds))) {
             scriptRequest = null
             currentCues = emptyList()
             playerPanel.update(null)
@@ -1693,6 +1813,50 @@ class MainActivity : ComponentActivity() {
     private fun card(color: Int = paper) = column().apply {
         background = appearance.surface(color, dp(22).toFloat())
         setPadding(dp(16), dp(12), dp(16), dp(12))
+    }
+
+    private data class MenuAction(
+        val title: String,
+        val detail: String? = null,
+        val destructive: Boolean = false,
+        val run: () -> Unit,
+    )
+
+    private fun showActions(title: String, actions: List<MenuAction>, message: String? = null, extra: View? = null) {
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val body = column().apply {
+            background = appearance.backdrop().apply { cornerRadius = dp(26).toFloat() }
+            setPadding(dp(16), dp(16), dp(16), dp(12))
+            addView(label(title, 18, ink, true).apply { maxLines = 3; ellipsize = TextUtils.TruncateAt.END })
+            if (message != null) addView(label(message, 13, muted), spaced(6))
+            if (extra != null) addView(extra, spaced(6))
+            for (action in actions) {
+                val color = if (action.destructive) 0xFF9C333B.toInt() else ink
+                addView(row().apply {
+                    minimumHeight = dp(46)
+                    background = appearance.ripple(paper, dp(14).toFloat())
+                    setPadding(dp(12), dp(7), dp(12), dp(7))
+                    addView(column().apply {
+                        addView(label(action.title, 14, color, true))
+                        action.detail?.let { addView(label(it, 12, muted), spaced(3)) }
+                    }, weight())
+                    contentDescription = listOfNotNull(action.title, action.detail).joinToString("，")
+                    isFocusable = true
+                    setOnClickListener {
+                        dialog.dismiss()
+                        action.run()
+                    }
+                }, spaced(6))
+            }
+            addView(sectionButton("取消") { dialog.dismiss() }, spaced(8))
+        }
+        dialog.setContentView(ScrollView(this).apply { addView(body) })
+        dialog.show()
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setLayout(minOf(resources.displayMetrics.widthPixels - dp(28), dp(440)), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
     }
 
     private fun label(value: String, size: Int, color: Int, bold: Boolean = false) =
